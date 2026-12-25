@@ -450,6 +450,84 @@ def test_single_cta_sorted_idx_rejects_too_many_experts():
         _get_sorted_idx_blocks_single_cta(topk_ids, 2049, 8)
 
 
+def test_sorted_idx_strided_singleton_and_transposed_views():
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA required')
+    from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import (
+        _get_sorted_idx_blocks_parallel,
+        _get_sorted_idx_blocks_single_cta,
+        _get_sorted_idx_single_cta,
+        _get_sorted_idx_triton,
+    )
+
+    # Column-major (1, K) view whose .flatten() would otherwise retain stride > 1
+    buf = torch.full((64, ), 999999, dtype=torch.int64, device='cuda')
+    buf[0] = 3
+    buf[8] = 1
+    buf[16] = 2
+    buf[24] = 0
+    col_major_1xk = buf.as_strided((1, 4), (1, 8))
+
+    # Row-strided (M, 1) view whose .flatten() would otherwise retain stride > 1
+    row_buf = torch.tensor([[3], [999999], [1], [999999], [2], [999999], [0], [999999]],
+                           dtype=torch.int64,
+                           device='cuda')
+    strided_mx1 = row_buf[::2]
+
+    # Column-major (M, K) view
+    base_mk = torch.tensor([[3, 1], [2, 0], [1, 3], [0, 2]], dtype=torch.int64, device='cuda')
+    col_major_mk = torch.empty((2, 4), dtype=torch.int64, device='cuda').T
+    col_major_mk.copy_(base_mk)
+
+    for view in (col_major_1xk, strided_mx1, col_major_mk):
+        _assert_sorted_idx_metadata(view, 4, _get_sorted_idx_single_cta(view, 4))
+        _assert_sorted_idx_metadata(view, 4, _get_sorted_idx_triton(view, 4))
+        _assert_sorted_idx_block_metadata(view, 4, 2, _get_sorted_idx_blocks_single_cta(view, 4, 2))
+        _assert_sorted_idx_block_metadata(view, 4, 2, _get_sorted_idx_blocks_parallel(view, 4, 4, 0, 2))
+
+
+def test_sorted_idx_masks_out_of_range_expert_ids_and_validates_extents():
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA required')
+    from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import (
+        _get_sorted_idx_blocks_parallel,
+        _get_sorted_idx_blocks_single_cta,
+        _get_sorted_idx_single_cta,
+        _get_sorted_idx_triton,
+    )
+
+    # Out-of-range expert IDs (both negative sentinel -1 and >= num_experts) must not access OOB memory
+    topk_ids = torch.tensor([[3, -1], [999999, 1], [0, 4], [2, 1]], dtype=torch.int64, device='cuda')
+    expected_start = torch.tensor([0, 1, 3, 4], dtype=torch.int32, device='cuda')
+    expected_end = torch.tensor([1, 3, 4, 5], dtype=torch.int32, device='cuda')
+
+    for fn in (_get_sorted_idx_single_cta, _get_sorted_idx_triton):
+        sorted_idx, exp_start, exp_end = fn(topk_ids, 4)
+        torch.testing.assert_close(exp_start, expected_start)
+        torch.testing.assert_close(exp_end, expected_end)
+        valid_routes = sorted_idx[:int(exp_end[-1])].to(torch.int64)
+        gathered_experts = topk_ids.contiguous().view(-1)[valid_routes]
+        assert torch.equal(gathered_experts, torch.tensor([0, 1, 1, 2, 3], dtype=torch.int64, device='cuda'))
+
+    for block_fn in (
+        lambda t: _get_sorted_idx_blocks_single_cta(t, 4, 2),
+        lambda t: _get_sorted_idx_blocks_parallel(t, 4, 4, 0, 2),
+    ):
+        sorted_idx, exp_start, exp_end, block_end, _, _ = block_fn(topk_ids)
+        torch.testing.assert_close(exp_start, expected_start)
+        torch.testing.assert_close(exp_end, expected_end)
+        torch.testing.assert_close(block_end, torch.tensor([1, 2, 3, 4], dtype=torch.int32, device='cuda'))
+
+    meta_ids = torch.zeros((2, 0), device='meta', dtype=torch.int64)
+    for invalid_n in (0, -1):
+        with pytest.raises(ValueError, match='num_experts must be positive'):
+            _get_sorted_idx_triton(meta_ids, invalid_n)
+        with pytest.raises(ValueError, match='num_experts must be positive'):
+            _get_sorted_idx_single_cta(meta_ids, invalid_n)
+    with pytest.raises(ValueError, match='Invalid local expert range'):
+        _get_sorted_idx_blocks_parallel(torch.zeros((2, 1), device='meta', dtype=torch.int64), 4, 3, 2, 8)
+
+
 def _get_sorted_idx(topk_idx: torch.Tensor, num_experts: int):
     flatten_topk_idx = topk_idx.flatten()
     sorted_ids = flatten_topk_idx.argsort()
